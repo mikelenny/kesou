@@ -13601,11 +13601,66 @@ render();
   });
 
   // file:// 下浏览器不允许注册 Service Worker；请用本地服务器或 https 打开
+  // 离线优先：页面由 Service Worker 从本地缓存秒开，更新检查全部在后台进行
   if('serviceWorker' in navigator && location.protocol !== 'file:'){
-    window.addEventListener('load', ()=>{
-      navigator.serviceWorker.register('./sw.js', {scope: './'}).catch(err=>{
-        console.warn('Service Worker 注册失败：', err);
+    const hadController = !!navigator.serviceWorker.controller;
+
+    /* 新版本就绪时在右下角显示一个小按钮，不打断当前阅读 */
+    const showUpdateHint = ()=>{
+      if(document.getElementById('kesouUpdateHint')) return;
+      const btn = document.createElement('button');
+      btn.id = 'kesouUpdateHint';
+      btn.type = 'button';
+      btn.textContent = '有新版本 · 点此刷新';
+      btn.title = '新版本已下载到本地，刷新后生效';
+      btn.style.cssText = 'position:fixed;right:14px;bottom:18px;z-index:99999;' +
+        'padding:9px 15px;border:0;border-radius:999px;background:#2E7D32;color:#fff;' +
+        'font-size:13px;line-height:1.2;box-shadow:0 6px 18px rgba(0,0,0,.22);' +
+        'cursor:pointer;opacity:0;transform:translateY(8px);' +
+        'transition:opacity .25s,transform .25s;';
+      btn.onclick = ()=>{
+        btn.disabled = true;
+        btn.textContent = '正在刷新…';
+        location.reload();
+      };
+      document.body.appendChild(btn);
+      requestAnimationFrame(()=>{
+        btn.style.opacity = '1';
+        btn.style.transform = 'translateY(0)';
       });
+    };
+
+    navigator.serviceWorker.addEventListener('message', ev=>{
+      const d = ev.data || {};
+      if(d.type === 'kesou-shell-updated') showUpdateHint();
+    });
+    // 新的 sw.js 接管时也提示刷新（第一次安装不提示）
+    navigator.serviceWorker.addEventListener('controllerchange', ()=>{
+      if(hadController) showUpdateHint();
+    });
+
+    window.addEventListener('load', ()=>{
+      navigator.serviceWorker.register('./sw.js', {scope: './', updateViaCache: 'none'})
+        .then(reg=>{
+          // 后台检查更新：延迟 + 限频，绝不影响页面打开
+          let lastCheck = 0;
+          const check = ()=>{
+            const now = Date.now();
+            if(now - lastCheck < 30 * 60 * 1000) return;
+            lastCheck = now;
+            try{ reg.update().catch(()=>{}); }catch(e){}
+            try{
+              if(reg.active) reg.active.postMessage({type: 'kesou-check-update'});
+            }catch(e){}
+          };
+          setTimeout(check, 4000);
+          document.addEventListener('visibilitychange', ()=>{
+            if(document.visibilityState === 'visible') check();
+          });
+        })
+        .catch(err=>{
+          console.warn('Service Worker 注册失败：', err);
+        });
     });
   }
 })();
@@ -13638,23 +13693,20 @@ render();
       }
 
       if('serviceWorker' in navigator && location.protocol !== 'file:'){
-        setStatus('正在准备离线缓存…');
-        try{
-          const reg = await Promise.race([
-            navigator.serviceWorker.getRegistration(),
-            wait(1200).then(()=>null)
-          ]);
-          if(!reg) setStatus('正在注册离线缓存…');
-
-          const ready = await Promise.race([
-            navigator.serviceWorker.ready.then(()=>true).catch(()=>true),
-            wait(15000).then(()=>false)
-          ]);
-          if(!ready){
-            swSlow = true;
-            setStatus('离线缓存将在后台继续…');
-          }
-        }catch(e){}
+        // 已经被 Service Worker 接管 → 页面来自本地缓存，不需要等缓存安装
+        if(!navigator.serviceWorker.controller){
+          setStatus('正在准备离线缓存…');
+          try{
+            const ready = await Promise.race([
+              navigator.serviceWorker.ready.then(()=>true).catch(()=>true),
+              wait(8000).then(()=>false)
+            ]);
+            if(!ready){
+              swSlow = true;
+              setStatus('离线缓存将在后台继续…');
+            }
+          }catch(e){}
+        }
       }
 
       if(!swSlow) setStatus('准备就绪');

@@ -1,15 +1,20 @@
-/* 可搜 Service Worker —— 离线缓存
+/* 可搜 Service Worker —— 离线优先
  * 策略：
  *   - 应用外壳（HTML / manifest / 图标 / 依赖库）：安装时预缓存
+ *   - 页面导航：缓存优先，秒开；后台再连服务器检查更新（不阻塞打开）
  *   - 同源资源：缓存优先，后台更新
- *   - 页面导航：网络优先，断网时用缓存
  *   - CDN 兜底资源：stale-while-revalidate（首次联网后即可离线）
+ *   - 检测到新版本时给页面发消息，页面右下角提示“点此刷新”
  */
-const VERSION = 'kesou-v1.1.8';
+const VERSION = 'kesou-v1.1.9';
 const CORE_CACHE = 'kesou-core-' + VERSION;
 const RUNTIME_CACHE = 'kesou-runtime-' + VERSION;
 
+const SHELL_URL = './可搜.html';
+const SHELL_ABS = new URL(SHELL_URL, self.location.href).href;
+
 const CORE_ASSETS = [
+  './index.html',
   './可搜.html',
   './manifest.webmanifest',
   './icons/icon-192.png',
@@ -62,6 +67,55 @@ self.addEventListener('activate', event => {
   })());
 });
 
+/* 内容指纹：用来判断“服务器上的页面”和“缓存里的页面”是否不同。
+   不依赖手动改版本号，HTML 内容一变就能识别。 */
+function quickHash(text){
+  let h = 5381;
+  for (let i = 0; i < text.length; i++) {
+    h = ((h << 5) + h + text.charCodeAt(i)) | 0;
+  }
+  return (h >>> 0).toString(36) + ':' + text.length;
+}
+
+async function notifyUpdate(version){
+  try{
+    const clients = await self.clients.matchAll({type: 'window', includeUncontrolled: true});
+    clients.forEach(c => {
+      try{ c.postMessage({type: 'kesou-shell-updated', version: version || ''}); }catch(e){}
+    });
+  }catch(e){}
+}
+
+/* 后台拉取最新页面并写入缓存。
+   所有导航都以应用外壳为准（GitHub Pages 根地址也会落到同一个页面），
+   所以这里统一检查 ./可搜.html：有变化就更新缓存并通知页面。
+   返回网络响应（没有网络时返回 null），调用方可以选择是否等待。 */
+async function refreshShell(cache){
+  try{
+    const res = await fetch(SHELL_ABS, {cache: 'no-cache', credentials: 'same-origin'});
+    if(!res || !res.ok) return res || null;
+
+    let newHash = '';
+    let oldHash = '';
+    try{ newHash = quickHash(await res.clone().text()); }catch(e){}
+    const old = await cache.match(SHELL_URL, {ignoreSearch: true});
+    if(old){
+      try{ oldHash = quickHash(await old.clone().text()); }catch(e){}
+    }
+
+    let putOk = true;
+    try{ await cache.put(SHELL_URL, res.clone()); }catch(e){ putOk = false; }
+
+    // 只有“旧版本 → 新版本”且缓存写入成功才提示；首次安装不提示
+    if(putOk && oldHash && newHash && newHash !== oldHash){
+      notifyUpdate(newHash);
+    }
+    return res;
+  }catch(e){
+    return null;
+  }
+}
+
 async function cacheFirst(request, cacheName) {
   const cache = await caches.open(cacheName);
   const cached = await cache.match(request);
@@ -71,23 +125,6 @@ async function cacheFirst(request, cacheName) {
     cache.put(request, response.clone());
   }
   return response;
-}
-
-async function networkFirst(request) {
-  try {
-    const response = await fetch(request);
-    if (response && response.ok) {
-      const cache = await caches.open(CORE_CACHE);
-      cache.put(request, response.clone());
-    }
-    return response;
-  } catch (err) {
-    const cached = await caches.match(request);
-    if (cached) return cached;
-    const shell = await caches.match('./可搜.html');
-    if (shell) return shell;
-    throw err;
-  }
 }
 
 async function staleWhileRevalidate(request) {
@@ -110,7 +147,31 @@ self.addEventListener('fetch', event => {
   const url = new URL(request.url);
 
   if (request.mode === 'navigate') {
-    event.respondWith(networkFirst(request));
+    const cachePromise = caches.open(CORE_CACHE);
+    let networkPromise = null;
+    const getNetwork = () => {
+      if(!networkPromise){
+        networkPromise = cachePromise.then(cache => refreshShell(cache));
+      }
+      return networkPromise;
+    };
+
+    // 页面从缓存秒开；同时后台连服务器检查更新，完全不阻塞打开
+    event.waitUntil(getNetwork());
+
+    event.respondWith((async () => {
+      const cache = await cachePromise;
+      // 1) 本次导航地址的缓存（忽略 ?query）
+      let cached = await cache.match(request, {ignoreSearch: true});
+      // 2) 兜底：任何同源导航都用应用外壳（例如访问目录根地址）
+      if(!cached) cached = await cache.match(SHELL_URL, {ignoreSearch: true});
+      if(cached) return cached;
+
+      // 3) 首次访问（还没有缓存）才等网络
+      const res = await getNetwork();
+      if(res) return res;
+      return (await cache.match(SHELL_URL, {ignoreSearch: true})) || Response.error();
+    })());
     return;
   }
 
@@ -118,5 +179,16 @@ self.addEventListener('fetch', event => {
     event.respondWith(cacheFirst(request, CORE_CACHE));
   } else {
     event.respondWith(staleWhileRevalidate(request));
+  }
+});
+
+/* 页面可以主动要求检查更新（切回前台时用），同样在后台进行 */
+self.addEventListener('message', event => {
+  const data = event.data || {};
+  if(data.type === 'kesou-check-update'){
+    event.waitUntil((async () => {
+      const cache = await caches.open(CORE_CACHE);
+      await refreshShell(cache);
+    })());
   }
 });
