@@ -6,7 +6,7 @@
  *   - CDN 兜底资源：stale-while-revalidate（首次联网后即可离线）
  *   - 检测到新版本时给页面发消息，页面右下角提示“点此刷新”
  */
-const VERSION = 'kesou-v1.2.3';
+const VERSION = 'kesou-v1.2.6';
 const CORE_CACHE = 'kesou-core-' + VERSION;
 const RUNTIME_CACHE = 'kesou-runtime-' + VERSION;
 

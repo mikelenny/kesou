@@ -97,6 +97,17 @@ body{font-family:var(--ff,-apple-system,BlinkMacSystemFont,"PingFang SC","Helvet
 .del-btn{width:22px;height:22px;border-radius:50%;border:none;background:rgba(255,255,255,.2);color:#fff;font-size:13px;cursor:pointer;line-height:1;flex-shrink:0}
 .add-btn{border:1.5px dashed rgba(255,255,255,.5);background:transparent;color:rgba(255,255,255,.9);font-size:14px;font-family:inherit;width:28px;height:28px;border-radius:7px;cursor:pointer;flex-shrink:0;display:flex;align-items:center;justify-content:center;line-height:1}
 
+/* ===== 搜索栏收起 / 搜索历史下拉 ===== */
+body.search-collapsed .top-bar{display:none}
+.history-popover{position:absolute;top:calc(100% + 7px);left:0;min-width:210px;max-width:min(78vw,380px);max-height:300px;overflow-y:auto;background:#fff;color:#1e293b;border:1px solid #e2e8f0;border-radius:11px;box-shadow:0 12px 34px rgba(15,23,42,.24);padding:6px;z-index:400;display:none}
+.history-popover.show{display:block}
+.history-item{display:flex;align-items:center;gap:4px;padding:6px 6px 6px 10px;border-radius:7px;cursor:pointer;font-size:13px;line-height:1.35}
+.history-item:hover{background:#f1f5f9}
+.history-item .h-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.history-del{flex-shrink:0;border:none;background:transparent;color:#94a3b8;font-size:16px;line-height:1;cursor:pointer;padding:2px 7px;border-radius:5px;font-family:inherit}
+.history-del:hover{background:#fee2e2;color:#dc2626}
+.history-empty{padding:10px;font-size:12px;color:#94a3b8;text-align:center}
+
 .nav-btn{width:30px;height:28px;border-radius:7px;border:1px solid rgba(255,255,255,.35);background:rgba(255,255,255,.15);color:#fff;font-size:14px;font-weight:700;cursor:pointer;line-height:1;display:flex;align-items:center;justify-content:center;flex-shrink:0;font-family:inherit}
 .nav-btn:disabled{opacity:.35;cursor:default}
 .nav-btn:not(:disabled):active{background:rgba(255,255,255,.3)}
@@ -671,6 +682,7 @@ body.boot-loading{overflow:hidden}
 		<button class="import-btn" id="importBtn" type="button">导入文件</button>
 		<button class="import-btn" id="installBtn" type="button" style="display:none">安装</button>
 		<button class="import-btn" id="clearBtn" type="button">清除导入</button>
+		<button class="import-btn" id="searchToggleBtn" type="button" title="收起搜索栏（点击正文也可切换）">收起搜索</button>
 	</div>
   <div class="input-row">
 	<button class="nav-btn" id="prevBtn" disabled title="上一个匹配（↑）">↑</button>
@@ -9100,6 +9112,148 @@ function closeBookChip(bookName){
   }
 }
 
+/* ============ 搜索历史：独立 localStorage，不受「清除导入」影响 ============ */
+const SEARCH_HISTORY_KEY = 'kesou.search.history.v1';
+const SEARCH_HISTORY_MAX = 60;
+function loadSearchHistory(){
+  try{
+    const a = JSON.parse(localStorage.getItem(SEARCH_HISTORY_KEY) || '[]');
+    return Array.isArray(a) ? a.filter(x => typeof x === 'string' && x.trim()).slice(0, SEARCH_HISTORY_MAX) : [];
+  }catch(e){ return []; }
+}
+function saveSearchHistory(arr){
+  try{ localStorage.setItem(SEARCH_HISTORY_KEY, JSON.stringify((arr || []).slice(0, SEARCH_HISTORY_MAX))); }catch(e){}
+}
+function rememberSearchTerms(terms){
+  const out = loadSearchHistory();
+  let changed = false;
+  (terms || []).forEach(raw=>{
+    const kw = String(raw == null ? '' : raw).trim();
+    if(!kw) return;
+    const i = out.indexOf(kw);
+    if(i === 0) return;
+    if(i > 0) out.splice(i, 1);
+    out.unshift(kw);
+    changed = true;
+  });
+  if(changed) saveSearchHistory(out);
+}
+function removeSearchHistoryItem(kw){
+  saveSearchHistory(loadSearchHistory().filter(x => x !== kw));
+  refreshAllHistoryPopovers();
+}
+function filteredSearchHistory(q){
+  const s = String(q == null ? '' : q).trim().toLowerCase();
+  const all = loadSearchHistory();
+  if(!s) return all;
+  return all.filter(x => x.toLowerCase().indexOf(s) >= 0);
+}
+function closeHistoryPopovers(except){
+  document.querySelectorAll('.history-popover.show').forEach(p=>{ if(p !== except) p.classList.remove('show'); });
+}
+function renderHistoryPopover(pop, q){
+  pop.innerHTML = '';
+  const list = filteredSearchHistory(q);
+  if(!list.length){
+    const empty = document.createElement('div');
+    empty.className = 'history-empty';
+    empty.textContent = (String(q == null ? '' : q).trim() ? '没有匹配的历史关键词' : '暂无历史搜索');
+    pop.appendChild(empty);
+    return;
+  }
+  const wrap = pop.parentElement;
+  const idx = Number(wrap && wrap.dataset ? wrap.dataset.idx || 0 : 0);
+  list.forEach(kw=>{
+    const row = document.createElement('div');
+    row.className = 'history-item';
+    const txt = document.createElement('span');
+    txt.className = 'h-text';
+    txt.textContent = kw;
+    txt.title = kw;
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'history-del';
+    del.textContent = '×';
+    del.title = '删除这条历史搜索';
+    del.setAttribute('aria-label', '删除历史搜索：' + kw);
+    del.onclick = (ev)=>{
+      ev.stopPropagation(); ev.preventDefault();
+      removeSearchHistoryItem(kw);
+    };
+    row.appendChild(txt); row.appendChild(del);
+    row.onclick = (ev)=>{
+      ev.stopPropagation(); ev.preventDefault();
+      const inp = wrap.querySelector('.cond-input');
+      if(!inp) return;
+      inp.value = kw;
+      if(typeof draftConditions !== 'undefined' && draftConditions[idx] !== undefined) draftConditions[idx] = kw;
+      wrap.classList.toggle('has-value', !!kw);
+      closeHistoryPopovers();
+      if(typeof commitDraft === 'function') commitDraft();
+      if(typeof updateNavBtns === 'function') updateNavBtns();
+      inp.blur();
+    };
+    pop.appendChild(row);
+  });
+}
+function refreshAllHistoryPopovers(){
+  document.querySelectorAll('.history-popover').forEach(p=>{
+    const inp = p.parentElement && p.parentElement.querySelector('.cond-input');
+    if(inp) renderHistoryPopover(p, inp.value);
+  });
+}
+function attachHistoryPopover(input, wrap, idx){
+  wrap.dataset.idx = String(idx);
+  const pop = document.createElement('div');
+  pop.className = 'history-popover';
+  pop.onclick = (e)=>e.stopPropagation();
+  wrap.appendChild(pop);
+  const show = ()=>{
+    renderHistoryPopover(pop, input.value);
+    closeHistoryPopovers(pop);
+    pop.classList.add('show');
+  };
+  input.addEventListener('focus', show);
+  input.addEventListener('click', (e)=>{ e.stopPropagation(); show(); });
+  input.addEventListener('input', ()=>{
+    renderHistoryPopover(pop, input.value);
+    closeHistoryPopovers(pop);
+    pop.classList.add('show');
+  });
+  input.addEventListener('keydown', (e)=>{
+    if(e.key === 'Escape'){ e.stopPropagation(); pop.classList.remove('show'); input.blur(); }
+  });
+  return pop;
+}
+
+/* 点正文收起搜索栏，再点一次展开；标题栏按钮同样可切换 */
+(function(){
+  const btn = document.getElementById('searchToggleBtn');
+  function setCollapsed(collapsed){
+    document.body.classList.toggle('search-collapsed', collapsed);
+    if(btn){
+      btn.textContent = collapsed ? '展开搜索' : '收起搜索';
+      btn.title = collapsed ? '展开搜索栏（点击正文也可切换）' : '收起搜索栏（点击正文也可切换）';
+    }
+    closeHistoryPopovers();
+    if(window.__syncTopSpacer) window.__syncTopSpacer();
+  }
+  if(btn) btn.addEventListener('click', (e)=>{
+    e.stopPropagation();
+    setCollapsed(!document.body.classList.contains('search-collapsed'));
+  });
+  document.addEventListener('click', (e)=>{
+    if(!e.target || !e.target.closest) return;
+    if(!e.target.closest('.cond-input-wrap')) closeHistoryPopovers();
+    if(e.defaultPrevented) return;
+    // 卡片展开/合拢、正文内容点击都不切换；只有点页面空白处才切换
+    if(e.target.closest('.card, .eq-item, .manual-section, .card-head, .card-body, .pdf-page, .txt-doc, .top-bar, .result-bar, #svgZoomOverlay, #toast, button, a, input, select, textarea, [role="button"]')) return;
+    const sel = window.getSelection && window.getSelection();
+    if(sel && String(sel.toString()).trim()) return;   // 选中文字时不切换
+    setCollapsed(!document.body.classList.contains('search-collapsed'));
+  }, true);
+})();
+
 /* ---------- 条件输入 ---------- */
 function makeCondInput(val, idx){
   const wrap = document.createElement('span');
@@ -9136,6 +9290,7 @@ function makeCondInput(val, idx){
     inp.focus();
   };
   inputWrap.appendChild(clearBtn);
+  attachHistoryPopover(inp, inputWrap, idx);
 
   // ★ 只改草稿：输入时绝不搜索、绝不跳转；等 Enter / 方向键 / 导航按钮
   inp.oninput = ()=>{
@@ -11543,6 +11698,7 @@ function applyDraftIfChanged(){
   if(!draftHasChanges()) return false;
   conditions = draftConditions.slice();
   condLogic  = draftCondLogic.slice();
+  rememberSearchTerms(conditions);
   // 关键词变了 → 之前记录的高亮元素引用失效，只保留页码
   lastPosition.book.forEach(v => { v.matchEl = null; });
   lastPosition.eq.forEach(v => { v.matchEl = null; });
